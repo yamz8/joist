@@ -141,16 +141,13 @@ int create(const QStringList &arguments) {
                                        "Repeat for each; Contractor, Architect, Owner by default", "party"});
     command.json();
     command.parser.process(arguments);
-    Backend backend(nullptr);
-    if (!backend.createProject(command.argument(0), command.parser.value("number")))
-        return fail(backend.error());
     const QStringList parties = command.parser.values("party");
-    if (!parties.isEmpty()) {
-        for (const QString &party : backend.parties())
-            backend.removeParty(party);
-        for (const QString &party : parties)
-            backend.addParty(party);
-    }
+    for (const QString &party : parties)
+        if (party.trimmed().isEmpty())
+            return fail("A party needs a name.");
+    Backend backend(nullptr);
+    if (!backend.createProject(command.argument(0), command.parser.value("number"), parties))
+        return fail(backend.error());
     if (command.wantsJson())
         print(QJsonObject{{"file", backend.projectFile()}, {"name", backend.projectName()},
                           {"parties", QJsonArray::fromStringList(backend.parties())}});
@@ -214,9 +211,19 @@ int show(const QStringList &arguments) {
         print(stdout, "\nAnswer: " + found.answer);
     for (const SheetLink &link : found.sheets)
         print(stdout, QString("Sheet: %1 in %2").arg(link.sheet, link.file));
-    for (const Event &event : found.history)
-        print(stdout, QString("%1\t%2 -> %3\t%4").arg(event.date.toString(Qt::ISODate), event.from, event.to,
-                                                      QStringList{event.action, event.note}.join(' ').trimmed()));
+    for (const Event &event : found.history) {
+        QStringList bits{event.action};
+        if (event.due.isValid())
+            bits << "due " + event.due.toString(Qt::ISODate);
+        if (!event.note.isEmpty())
+            bits << event.note;
+        if (!event.answer.isEmpty())
+            bits << event.answer;
+        const QString route = !event.from.isEmpty() && !event.to.isEmpty() ? event.from + " -> " + event.to
+                            : !event.to.isEmpty()                           ? event.to
+                                                                            : event.from;
+        print(stdout, QString("%1\t%2\t%3").arg(event.date.toString(Qt::ISODate), route, bits.join(' ').trimmed()));
+    }
     return 0;
 }
 
@@ -243,7 +250,9 @@ int add(const QStringList &arguments) {
         return 1;
     if (command.parser.isSet("to") && (to = party(backend, command.parser.value("to"))).isEmpty())
         return 1;
-    const int days = command.parser.isSet("due-in") ? command.parser.value("due-in").toInt() : -1;
+    int days = -1;
+    if (command.parser.isSet("due-in") && !parseDays(command.parser.value("due-in"), &days))
+        return fail("--due-in needs a whole number of days, 0 or more.");
     const QString item = backend.addItem(type, command.argument(1), from, to, days);
     if (item.isEmpty())
         return fail(backend.error().isEmpty() ? "Could not add it." : backend.error());
@@ -271,9 +280,12 @@ int pass(const QStringList &arguments) {
     if (!backend.item(item)["open"].toBool())
         return fail(item + " is closed. Reopen it first with: joist reopen " + item);
     const QString type = backend.item(item)["type"].toString();
-    backend.passTo(item, to,
-                   command.parser.isSet("due-in") ? command.parser.value("due-in").toInt() : backend.defaultDays(type),
-                   command.parser.value("note"));
+    int days = backend.defaultDays(type);
+    if (command.parser.isSet("due-in") && !parseDays(command.parser.value("due-in"), &days))
+        return fail("--due-in needs a whole number of days, 0 or more.");
+    if (to == backend.item(item)["ballInCourt"].toString())
+        return fail(to + " already holds " + item + ".");
+    backend.passTo(item, to, days, command.parser.value("note"));
     if (!backend.error().isEmpty())
         return fail(backend.error());
     return printItem(backend, item, command.wantsJson());
@@ -398,13 +410,27 @@ int notify(const QStringList &arguments) {
     }
     if (command.wantsJson()) {
         QJsonArray list;
-        for (const Overdue &item : pending)
+        int late = 0;
+        for (const Overdue &item : pending) {
+            late += item.daysLate > 0;
             list.append(QJsonObject{{"project", item.project}, {"code", item.code}, {"title", item.title},
                                     {"holder", item.holder}, {"daysLate", item.daysLate}});
-        print(QJsonObject{{"announced", list}, {"overdue", int(overdue.size())}});
+        }
+        const bool sent = !command.parser.isSet("dry-run");
+        // `announced` is empty on a dry run, so a script cannot mistake a
+        // preview for a notification that went out. `pending` is what would
+        // be announced.
+        print(QJsonObject{{"pending", list},
+                          {"announced", sent ? list : QJsonArray()},
+                          {"sent", sent},
+                          {"overdue", late},
+                          {"dueToday", int(pending.size()) - late}});
     } else {
-        for (const Overdue &item : pending)
-            print(stdout, QString("%1\t%2\t%3\t%4 days late").arg(item.project, item.code, item.holder).arg(item.daysLate));
+        for (const Overdue &item : pending) {
+            const QString when = item.daysLate == 0 ? QString("due today")
+                                                    : QString("%1 days late").arg(item.daysLate);
+            print(stdout, QString("%1\t%2\t%3\t%4").arg(item.project, item.code, item.holder, when));
+        }
     }
     return 0;
 }
@@ -440,6 +466,160 @@ int skill(const QStringList &arguments) {
     return 0;
 }
 
+int edit(const QStringList &arguments) {
+    Command command("edit", "Change an item's subject, question, spec section, or due date.", {"item"});
+    command.project();
+    command.parser.addOption({"title", "The subject", "text"});
+    command.parser.addOption({{"q", "question"}, "The RFI's question, or what the submittal covers", "text"});
+    command.parser.addOption({"spec", "Specification section", "section"});
+    command.parser.addOption({"due", "Due date, as YYYY-MM-DD", "date"});
+    command.json();
+    command.parser.process(arguments);
+    if (!command.parser.isSet("title") && !command.parser.isSet("question") && !command.parser.isSet("spec")
+        && !command.parser.isSet("due"))
+        return fail("Name what to change: --title, --question, --spec, or --due.");
+    if (command.parser.isSet("due") && !QDate::fromString(command.parser.value("due"), Qt::ISODate).isValid())
+        return fail("--due needs a date, as YYYY-MM-DD.");
+    Backend backend(nullptr);
+    if (!openProject(backend, command))
+        return 1;
+    const QString item = code(backend, command.argument(0));
+    if (item.isEmpty())
+        return 1;
+    if (command.parser.isSet("title"))
+        backend.setField(item, "title", command.parser.value("title").trimmed());
+    if (command.parser.isSet("question"))
+        backend.setField(item, "question", command.parser.value("question"));
+    if (command.parser.isSet("spec"))
+        backend.setField(item, "spec", command.parser.value("spec"));
+    if (command.parser.isSet("due"))
+        backend.setField(item, "due", command.parser.value("due"));
+    if (!backend.error().isEmpty())
+        return fail(backend.error());
+    return printItem(backend, item, command.wantsJson());
+}
+
+int removeItem(const QStringList &arguments) {
+    Command command("delete", "Delete an item. joist undo brings it back.", {"item"});
+    command.project();
+    command.json();
+    command.parser.process(arguments);
+    Backend backend(nullptr);
+    if (!openProject(backend, command))
+        return 1;
+    const QString item = code(backend, command.argument(0));
+    if (item.isEmpty())
+        return 1;
+    backend.deleteItem(item);
+    if (!backend.error().isEmpty())
+        return fail(backend.error());
+    if (command.wantsJson())
+        print(QJsonObject{{"deleted", item}});
+    else
+        print(stdout, "Deleted " + item);
+    return 0;
+}
+
+int partyCommand(const QStringList &arguments) {
+    Command command("party", "Add, remove, or rename a party on the team.", {"add|remove|rename", "name"});
+    command.project();
+    command.parser.addPositionalArgument("to", "The new name, for rename", "[to]");
+    command.json();
+    command.parser.process(arguments);
+    const QString action = command.argument(0);
+    if (action != "add" && action != "remove" && action != "rename")
+        return fail("Use party add, party remove, or party rename.");
+    if (command.argument(1).trimmed().isEmpty())
+        return fail("Name the party.");
+    if (action == "rename" && command.argument(2).trimmed().isEmpty())
+        return fail("Name what to rename it to.");
+    Backend backend(nullptr);
+    if (!openProject(backend, command))
+        return 1;
+    bool ok = false;
+    if (action == "add")
+        ok = backend.addParty(command.argument(1));
+    else if (action == "remove") {
+        const QString name = party(backend, command.argument(1));
+        if (name.isEmpty())
+            return 1;
+        ok = backend.removeParty(name);
+    } else {
+        const QString name = party(backend, command.argument(1));
+        if (name.isEmpty())
+            return 1;
+        ok = backend.renameParty(name, command.argument(2));
+    }
+    if (!ok)
+        return fail(backend.error().isEmpty() ? "Could not change the team." : backend.error());
+    if (command.wantsJson())
+        print(QJsonObject{{"parties", QJsonArray::fromStringList(backend.parties())}});
+    else
+        print(stdout, backend.parties().join(", "));
+    return 0;
+}
+
+int days(const QStringList &arguments) {
+    Command command("days", "Show or set how many days a new RFI, a new submittal, and a resubmittal get.");
+    command.project();
+    command.parser.addOption({"rfi", "Days for a new RFI", "days"});
+    command.parser.addOption({"submittal", "Days for a new submittal", "days"});
+    command.parser.addOption({"resubmit", "Days to send a revision back", "days"});
+    command.json();
+    command.parser.process(arguments);
+    auto read = [](const QCommandLineParser &parser, const QString &name, int *value) {
+        if (!parser.isSet(name))
+            return true;
+        if (!parseDays(parser.value(name), value) || *value > 365)
+            return fail("--" + name + " needs a whole number of days, 0 to 365."), false;
+        return true;
+    };
+    Backend backend(nullptr);
+    if (!openProject(backend, command))
+        return 1;
+    int rfi = backend.rfiDays(), submittal = backend.submittalDays(), resubmit = backend.resubmitDays();
+    if (!read(command.parser, "rfi", &rfi) || !read(command.parser, "submittal", &submittal)
+        || !read(command.parser, "resubmit", &resubmit))
+        return 1;
+    if (command.parser.isSet("rfi") || command.parser.isSet("submittal") || command.parser.isSet("resubmit"))
+        backend.setDefaultDays(rfi, submittal, resubmit);
+    if (!backend.error().isEmpty())
+        return fail(backend.error());
+    if (command.wantsJson())
+        print(QJsonObject{{"rfi", backend.rfiDays()},
+                          {"submittal", backend.submittalDays()},
+                          {"resubmit", backend.resubmitDays()}});
+    else
+        print(stdout, QString("rfi %1, submittal %2, resubmit %3")
+                          .arg(backend.rfiDays()).arg(backend.submittalDays()).arg(backend.resubmitDays()));
+    return 0;
+}
+
+int undoCommand(const QStringList &arguments, bool redo) {
+    Command command(redo ? "redo" : "undo", redo ? "Redo the last undone change." : "Undo the last change.");
+    command.project();
+    command.json();
+    command.parser.process(arguments);
+    Backend backend(nullptr);
+    if (!openProject(backend, command))
+        return 1;
+    if (!redo && !backend.canUndo())
+        return fail("Nothing to undo.");
+    if (redo && !backend.canRedo())
+        return fail("Nothing to redo.");
+    if (redo)
+        backend.redo();
+    else
+        backend.undo();
+    if (!backend.error().isEmpty())
+        return fail(backend.error());
+    if (command.wantsJson())
+        print(QJsonObject{{"canUndo", backend.canUndo()}, {"canRedo", backend.canRedo()}});
+    else
+        print(stdout, redo ? "Redone." : "Undone.");
+    return 0;
+}
+
 } // namespace
 
 QString cliSummary() {
@@ -450,20 +630,38 @@ QString cliSummary() {
            "  list [--open] [--overdue]         List RFIs and submittals\n"
            "  show <item>                       One item, its history and sheets\n"
            "  add <rfi|submittal> <title>       Log a new item\n"
+           "  edit <item> [--title ...]         Change the subject, question, spec, or due date\n"
            "  pass <item> <party>               Put the ball in their court\n"
            "  close <item> <action>             Answer, approve, reject, or withdraw\n"
            "  reopen <item>                     Reopen a closed item\n"
+           "  delete <item>                     Delete an item\n"
+           "  party add|remove|rename <name>    Change the team\n"
+           "  days [--rfi N] [--submittal N]    Usual days, and days to resubmit\n"
            "  link <item> <set.pdf> <sheet>     Link a Lintel drawing sheet\n"
            "  export <rfi|submittal|board|item> -o file.pdf\n"
            "  notify                            Announce overdue items\n"
+           "  undo, redo                        Undo or redo the last change\n"
            "  skill [install]                   Print the skill for coding agents, or install it\n"
            "\nMost take --json and --project. joist <command> --help says more.";
 }
 
 bool isCliCommand(const QString &word) {
-    return QStringList{"projects", "new",  "list",   "show",   "add",    "pass",  "close",
-                       "reopen",   "link", "export", "notify", "skill", "help"}
+    return QStringList{"projects", "new",   "list", "show",   "add",  "edit",   "pass", "close",
+                       "reopen",   "delete", "party", "days", "link", "export", "notify", "undo",
+                       "redo",     "skill", "help"}
         .contains(word);
+}
+
+Invocation classifyInvocation(const QString &word) {
+    if (word.isEmpty() || isCliCommand(word))
+        return Invocation::Command;
+    if (word == "open" || word.startsWith('-'))
+        return Invocation::Window;
+    ProjectStore::Match match = ProjectStore::Match::None;
+    ProjectStore::find(ProjectStore::defaultDirectory(), word, &match);
+    // An ambiguous name still opens the window, which says so. A word that
+    // matches nothing is a typo, not a project.
+    return match == ProjectStore::Match::None ? Invocation::Unknown : Invocation::Window;
 }
 
 int runCli(const QStringList &arguments) {
@@ -473,12 +671,18 @@ int runCli(const QStringList &arguments) {
          : command == "list"     ? list(arguments)
          : command == "show"     ? show(arguments)
          : command == "add"      ? add(arguments)
+         : command == "edit"     ? edit(arguments)
          : command == "pass"     ? pass(arguments)
          : command == "close"    ? close(arguments)
          : command == "reopen"   ? reopen(arguments)
+         : command == "delete"   ? removeItem(arguments)
+         : command == "party"    ? partyCommand(arguments)
+         : command == "days"     ? days(arguments)
          : command == "link"     ? link(arguments)
          : command == "export"   ? exportPdf(arguments)
          : command == "notify"   ? notify(arguments)
+         : command == "undo"     ? undoCommand(arguments, false)
+         : command == "redo"     ? undoCommand(arguments, true)
          : command == "skill"    ? skill(arguments)
          : (print(stdout, "Joist: RFI and submittal logs for construction projects.\n\n" + cliSummary()),
             command.isEmpty() || command == "help" ? 0 : 1);

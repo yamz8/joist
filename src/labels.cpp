@@ -7,6 +7,7 @@
 QString Labels::action(const QString &action) {
     if (action == "submitted") return QCoreApplication::translate("Labels", "Submitted");
     if (action == "reopened") return QCoreApplication::translate("Labels", "Reopened");
+    if (action == "due") return QCoreApplication::translate("Labels", "Due date");
     if (action == "answered") return QCoreApplication::translate("Labels", "Answered");
     if (action == "withdrawn") return QCoreApplication::translate("Labels", "Withdrawn");
     if (action == "approved") return QCoreApplication::translate("Labels", "Approved");

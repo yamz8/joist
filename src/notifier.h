@@ -35,7 +35,7 @@ public:
     static QString lateText(int days);
 
 private:
-    bool send(const QString &summary, const QString &body, QString *error);
+    bool send(const QString &summary, const QString &body, const QString &urgency, QString *error);
 
     QString m_stateFile;
     QString m_command;

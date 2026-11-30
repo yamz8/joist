@@ -11,9 +11,18 @@
 #include <QStandardPaths>
 #include <cmath>
 
+namespace {
+
+QString stateDirectory() {
+    const QString state = qEnvironmentVariable("XDG_STATE_HOME");
+    return (state.isEmpty() ? QDir::homePath() + "/.local/state" : state) + "/omarchy/current";
+}
+
+} // namespace
+
 Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl)
     : QObject(parent),
-      m_directory(directory.isEmpty() ? QDir::homePath() + "/.local/state/omarchy/current" : directory) {
+      m_directory(directory.isEmpty() ? stateDirectory() : directory) {
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(80);
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { m_debounce.start(); });
@@ -40,10 +49,28 @@ Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl)
             emit changed();
         }
     });
-    m_roundingPoll.setInterval(1000);
+    // The event socket says when rounding changes. The poll is only a fallback
+    // for when that socket isn't there, and it does not need to be every second.
+    m_roundingPoll.setInterval(30 * 1000);
     connect(&m_roundingPoll, &QTimer::timeout, this, &Theme::refreshRounding);
-    if (!m_hyprctl.isEmpty())
-        m_roundingPoll.start();
+    connect(&m_hyprSocket, &QLocalSocket::disconnected, this, [this] {
+        if (!m_roundingPoll.isActive())
+            m_roundingPoll.start();
+    });
+    connect(&m_hyprSocket, &QLocalSocket::readyRead, this, [this] {
+        m_hyprBuffer += m_hyprSocket.readAll();
+        while (m_hyprBuffer.contains('\n')) {
+            const QByteArray line = m_hyprBuffer.left(m_hyprBuffer.indexOf('\n'));
+            m_hyprBuffer.remove(0, m_hyprBuffer.indexOf('\n') + 1);
+            if (line.startsWith("configreloaded"))
+                refreshRounding();
+        }
+    });
+    if (!m_hyprctl.isEmpty()) {
+        watchHyprland();
+        if (m_hyprSocket.state() == QLocalSocket::UnconnectedState)
+            m_roundingPoll.start();
+    }
     reload();
 }
 
@@ -52,6 +79,28 @@ Theme::~Theme() {
         m_roundingProcess.kill();
         m_roundingProcess.waitForFinished(1000);
     }
+}
+
+void Theme::watchHyprland() {
+    const QString signature = qEnvironmentVariable("HYPRLAND_INSTANCE_SIGNATURE");
+    const QString runtime = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    if (signature.isEmpty() || runtime.isEmpty() || m_hyprSocket.state() != QLocalSocket::UnconnectedState)
+        return;
+    m_hyprSocket.connectToServer(runtime + "/hypr/" + signature + "/.socket2.sock");
+}
+
+int Theme::materialRadiusFor(int radius) {
+    static const int scales[] = {0, 4, 8, 12, 16, 28};
+    int best = 0;
+    int distance = 1000;
+    for (const int scale : scales) {
+        const int delta = qAbs(scale - radius);
+        if (delta < distance || (delta == distance && scale > best)) {
+            best = scale;
+            distance = delta;
+        }
+    }
+    return best;
 }
 
 void Theme::refreshRounding() {

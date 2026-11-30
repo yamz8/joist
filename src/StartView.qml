@@ -18,7 +18,7 @@ Item {
         anchors.centerIn: parent
         width: 420
         padding: 28
-        Material.roundedScale: theme.radius
+        Material.roundedScale: theme.materialRadius
         background: Rectangle { color: "#17171a"; radius: theme.radius; border.color: "#2a2a30" }
 
         ColumnLayout {

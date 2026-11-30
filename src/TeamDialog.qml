@@ -7,14 +7,21 @@ import QtQuick.Layouts
 // second answers them; renaming a party carries through every item.
 PanelDialog {
     id: dialog
-    width: 480
+    width: 560
     title: qsTr("Project and team")
 
     onOpened: {
         name.text = backend.projectName
         number.text = backend.projectNumber
+        rfiDays.value = backend.rfiDays
+        submittalDays.value = backend.submittalDays
+        resubmitDays.value = backend.resubmitDays
         added.text = ""
         added.forceActiveFocus()
+    }
+
+    function saveDays() {
+        backend.setDefaultDays(rfiDays.value, submittalDays.value, resubmitDays.value)
     }
     onClosed: win.leaveField()
 
@@ -94,6 +101,48 @@ PanelDialog {
             Layout.fillWidth: true
             Layout.topMargin: 4
             text: qsTr("New items go from the first party to the second.")
+            color: "#6c6c76"
+            font.pixelSize: 12
+            wrapMode: Text.Wrap
+        }
+
+        Label {
+            Layout.topMargin: 8
+            text: qsTr("Usual days")
+            color: "#7a7a84"
+            font.pixelSize: 11
+            font.capitalization: Font.AllUppercase
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            Label { text: qsTr("RFI"); color: "#9a9aa4" }
+            SpinBox {
+                id: rfiDays
+                from: 0
+                to: 365
+                editable: true
+                onValueModified: dialog.saveDays()
+            }
+            Label { text: qsTr("Submittal"); color: "#9a9aa4" }
+            SpinBox {
+                id: submittalDays
+                from: 0
+                to: 365
+                editable: true
+                onValueModified: dialog.saveDays()
+            }
+            Label { text: qsTr("Resubmit"); color: "#9a9aa4" }
+            SpinBox {
+                id: resubmitDays
+                from: 0
+                to: 365
+                editable: true
+                onValueModified: dialog.saveDays()
+            }
+        }
+        Label {
+            Layout.fillWidth: true
+            text: qsTr("A new item is due after these many days. Revise and resubmit uses the last.")
             color: "#6c6c76"
             font.pixelSize: 12
             wrapMode: Text.Wrap

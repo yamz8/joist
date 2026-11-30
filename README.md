@@ -52,9 +52,13 @@ Name the project with `-p` when there's more than one.
 joist projects                                  # every project, with open and overdue counts
 joist new "Harbor Street Clinic" -n 2417
 joist add rfi "Slab edge at grid C/4" -p 2417 -q "Which detail governs?" --spec "03 30 00"
+joist edit RFI-1 -p 2417 --title "Slab edge at grid C" --due 2026-12-01
 joist pass RFI-1 Architect -p 2417 --due-in 5 --note "Needs the structural answer"
 joist close RFI-1 answered -p 2417 --answer "Use 5/S-302."
-joist close SUB-4 revise-resubmit -p 2417       # back to the submitter as revision 1
+joist close SUB-4 revise-resubmit -p 2417 --note "Lap lengths"  # back to the submitter as revision 1
+joist party add "Structural Engineer" -p 2417
+joist days --rfi 10 --resubmit 7 -p 2417
+joist undo -p 2417
 joist list -p 2417 --overdue --json
 joist link RFI-1 drawings.pdf A-101 -p 2417
 joist export board -p 2417 -o ball-in-court.pdf # also rfi, submittal, or RFI-1 for its form

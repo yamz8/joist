@@ -3,6 +3,7 @@
 
 #include <QCommandLineParser>
 #include <QGuiApplication>
+#include <cstdio>
 #include <QIcon>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
@@ -22,9 +23,12 @@ int main(int argc, char *argv[]) {
     // Commands and help draw no window, so they must not need a display, even
     // where the desktop exports QT_QPA_PLATFORM=wayland. Bare joist prints
     // help, as a command line tool should; the launcher says joist open.
-    const QByteArray first = argc > 1 ? QByteArray(argv[1]) : QByteArray();
-    const bool command = argc == 1 || isCliCommand(QString::fromLocal8Bit(first));
-    bool windowless = command;
+    const QString first = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QString();
+    const Invocation invocation = classifyInvocation(first);
+    const bool command = invocation == Invocation::Command;
+    // A typo such as `joist lst` is not a project name. Say so and exit,
+    // instead of opening a window that then has nothing to show.
+    bool windowless = command || invocation == Invocation::Unknown;
     for (int i = 1; i < argc; ++i) {
         const QByteArray argument(argv[i]);
         windowless = windowless || argument == "--help" || argument == "-h" || argument == "--version" || argument == "-v";
@@ -45,6 +49,11 @@ int main(int argc, char *argv[]) {
     // notifications speak the user's language too.
     Translator translator;
     app.installTranslator(&translator);
+
+    if (invocation == Invocation::Unknown) {
+        fprintf(stderr, "joist: no command or project named \"%s\".\n\n%s\n", qPrintable(first), qPrintable(cliSummary()));
+        return 1;
+    }
 
     if (command)
         return runCli(app.arguments());

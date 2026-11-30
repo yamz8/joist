@@ -16,12 +16,15 @@ Item {
             .some(value => value.toLowerCase().indexOf(text) >= 0)
     }
 
-    readonly property var columns: backend.board.map(column => ({
-        party: column.party,
-        overdue: column.overdue,
-        total: column.items.length,
-        items: column.items.filter(matches)
-    }))
+    readonly property var columns: backend.board.map(column => {
+        const items = column.items.filter(matches)
+        return {
+            party: column.party,
+            overdue: items.filter(item => item.overdue).length,
+            total: items.length,
+            items
+        }
+    })
 
     // The order J and K walk through: down each column, left to right.
     readonly property var codes: {

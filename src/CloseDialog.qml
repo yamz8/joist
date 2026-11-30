@@ -23,13 +23,47 @@ PanelDialog {
         open()
     }
 
-    onOpened: list.forceActiveFocus()
-    onAccepted: backend.closeItem(item.code, actions[list.currentIndex], answer.text, note.text)
+    onOpened: answer.forceActiveFocus()
+
+    function confirm() {
+        const action = actions[list.currentIndex]
+        const words = answer.text.trim()
+        if (action === "revise-resubmit" && words === "" && note.text.trim() === "") {
+            backend.reportError(qsTr("Write what has to change."))
+            answer.forceActiveFocus()
+            return
+        }
+        if (action !== "withdrawn" && action !== "revise-resubmit" && words === "") {
+            backend.reportError(rfi ? qsTr("Write the answer first.") : qsTr("Write the review comments first."))
+            answer.forceActiveFocus()
+            return
+        }
+        backend.closeItem(item.code, action, answer.text, note.text)
+        close()
+    }
 
     ColumnLayout {
         anchors.left: parent.left
         anchors.right: parent.right
         spacing: 12
+
+        Label {
+            Layout.fillWidth: true
+            visible: dialog.item && dialog.item.title !== ""
+            text: dialog.item ? dialog.item.title : ""
+            font.pixelSize: 15
+            font.bold: true
+            wrapMode: Text.Wrap
+        }
+        Label {
+            Layout.fillWidth: true
+            visible: dialog.item && dialog.item.question !== ""
+            text: dialog.item ? dialog.item.question : ""
+            color: "#c8c8d0"
+            wrapMode: Text.Wrap
+            maximumLineCount: 6
+            elide: Text.ElideRight
+        }
 
         ListView {
             id: list
@@ -38,8 +72,8 @@ PanelDialog {
             interactive: false
             model: dialog.actions
             keyNavigationEnabled: true
-            Keys.onReturnPressed: dialog.accept()
-            Keys.onEnterPressed: dialog.accept()
+            Keys.onReturnPressed: dialog.confirm()
+            Keys.onEnterPressed: dialog.confirm()
             Keys.onPressed: (event) => {
                 const n = parseInt(event.text)
                 if (n >= 1 && n <= dialog.actions.length) {
@@ -84,7 +118,7 @@ PanelDialog {
             id: note
             Layout.fillWidth: true
             placeholderText: qsTr("Note for the history (optional)")
-            onAccepted: dialog.accept()
+            onAccepted: dialog.confirm()
         }
     }
 
@@ -93,7 +127,7 @@ PanelDialog {
         Button { text: qsTr("Cancel"); flat: true; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
         AccentButton {
             text: dialog.actions[list.currentIndex] === "revise-resubmit" ? qsTr("Send back") : qsTr("Close item")
-            DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            onClicked: dialog.confirm()
         }
     }
 }

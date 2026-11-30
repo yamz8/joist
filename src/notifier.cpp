@@ -5,6 +5,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLockFile>
 #include <QProcess>
 #include <QSaveFile>
 #include <QStandardPaths>
@@ -65,10 +66,23 @@ QString Notifier::lateText(int days) {
 }
 
 bool Notifier::notify(const QList<Overdue> &overdue, const QDate &today, QString *error) {
+    // The window and the hourly timer share this file. Without the lock both
+    // can read "not yet sent" and announce the same item twice.
+    QLockFile lock(m_stateFile + ".lock");
+    lock.setStaleLockTime(30000);
+    if (!lock.tryLock(5000)) {
+        if (error)
+            *error = tr("Someone else is sending notifications. Try again.");
+        return false;
+    }
     const QList<Overdue> due = pending(overdue, today);
     if (due.isEmpty())
         return true;
 
+    int late = 0;
+    for (const Overdue &item : due)
+        late += item.daysLate > 0;
+    const int dueToday = int(due.size()) - late;
     bool sent = true;
     if (due.size() > SummaryThreshold) {
         QStringList lines;
@@ -76,13 +90,18 @@ bool Notifier::notify(const QList<Overdue> &overdue, const QDate &today, QString
             lines.append(tr("%1 %2 · %3").arg(item.code, item.holder, lateText(item.daysLate)));
         if (due.size() > 6)
             lines.append(tr("and %n more", nullptr, int(due.size() - 6)));
-        sent = send(tr("%n overdue items", nullptr, int(due.size())), lines.join("\n"), error);
+        // Due today is not overdue. A mixed batch says both, and only a
+        // genuinely late item is critical.
+        const QString title = late == 0 ? tr("%n items due today", nullptr, int(due.size()))
+                             : dueToday == 0 ? tr("%n overdue items", nullptr, late)
+                                             : tr("%1 overdue, %2 due today").arg(late).arg(dueToday);
+        sent = send(title, lines.join("\n"), late == 0 ? "normal" : "critical", error);
     } else {
         for (const Overdue &item : due) {
             const QString summary = item.daysLate == 0 ? tr("%1 is due today").arg(item.code)
                                                        : tr("%1 is %n days overdue", nullptr, item.daysLate).arg(item.code);
             const QString body = tr("%1\nBall in court: %2\n%3").arg(item.title, item.holder, item.project);
-            sent = send(summary, body, error) && sent;
+            sent = send(summary, body, item.daysLate == 0 ? "normal" : "critical", error) && sent;
         }
     }
     if (!sent)
@@ -106,9 +125,9 @@ bool Notifier::notify(const QList<Overdue> &overdue, const QDate &today, QString
     return true;
 }
 
-bool Notifier::send(const QString &summary, const QString &body, QString *error) {
+bool Notifier::send(const QString &summary, const QString &body, const QString &urgency, QString *error) {
     QProcess process;
-    process.start(m_command, {"--app-name=Joist", "--icon=joist", "--urgency=critical", summary, body});
+    process.start(m_command, {"--app-name=Joist", "--icon=joist", "--urgency=" + urgency, summary, body});
     if (!process.waitForStarted(3000)) {
         if (error)
             *error = tr("Could not send a notification: %1 is not installed.").arg(m_command);

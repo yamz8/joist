@@ -5,7 +5,9 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLockFile>
 #include <QProcess>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QUrl>
 #include <algorithm>
@@ -14,6 +16,13 @@
 #include "labels.h"
 #include "notifier.h"
 #include "pdfexport.h"
+
+Backend::~Backend() {
+    if (m_lintelProbe && m_lintelProbe->state() != QProcess::NotRunning) {
+        m_lintelProbe->kill();
+        m_lintelProbe->waitForFinished(200);
+    }
+}
 
 Backend::Backend(FilePicker *picker, const QString &directory, QObject *parent)
     : QObject(parent), m_picker(picker),
@@ -53,6 +62,10 @@ Backend::Backend(FilePicker *picker, const QString &directory, QObject *parent)
 
     refreshProjects();
     watch();
+    // Tests pass their own directory and a fake lintel; only the real app
+    // asks ahead of time, so the first open usually already knows.
+    if (directory.isEmpty())
+        probeLintel();
 }
 
 void Backend::setToday(const QDate &today) {
@@ -115,8 +128,7 @@ void Backend::reloadFromDisk() {
                 if (ProjectStore::load(m_file, project, &error)) {
                     m_project = project;
                     m_saved = contents;
-                    m_undo.clear();
-                    m_redo.clear();
+                    loadUndo();
                     emit projectChanged();
                 }
             }
@@ -134,7 +146,7 @@ void Backend::openLast() {
         openProject(path);
 }
 
-bool Backend::createProject(const QString &name, const QString &number) {
+bool Backend::createProject(const QString &name, const QString &number, const QStringList &parties) {
     if (name.trimmed().isEmpty()) {
         reportError(tr("Give the project a name."));
         return false;
@@ -142,8 +154,24 @@ bool Backend::createProject(const QString &name, const QString &number) {
     Project project;
     project.name = name.trimmed();
     project.number = number.trimmed();
-    // The usual three, in the order an RFI travels; the team dialog edits them.
-    project.parties = {tr("Contractor"), tr("Architect"), tr("Owner")};
+    // Stored in English, so a project reads the same in every language and
+    // `joist pass RFI-1 Architect` matches the team the skill describes. The
+    // usual three, in the order an RFI travels; the team dialog edits them.
+    QStringList team = parties.isEmpty() ? QStringList{"Contractor", "Architect", "Owner"} : parties;
+    for (const QString &party : team) {
+        const QString trimmed = party.trimmed();
+        if (trimmed.isEmpty()) {
+            reportError(tr("A party needs a name."));
+            return false;
+        }
+        for (const QString &existing : project.parties)
+            if (existing.compare(trimmed, Qt::CaseInsensitive) == 0) {
+                reportError(tr("%1 is already on the team.").arg(trimmed));
+                return false;
+            }
+        project.parties.append(trimmed);
+    }
+    project.resubmitDays = 7;
     const QString path = ProjectStore::pathFor(m_directory, project);
     QString error;
     if (!ProjectStore::save(path, project, &error)) {
@@ -165,8 +193,7 @@ bool Backend::openProject(const QString &file, bool remember) {
     m_saved = source.open(QIODevice::ReadOnly) ? source.readAll() : QByteArray();
     m_file = QFileInfo(file).absoluteFilePath();
     m_project = project;
-    m_undo.clear();
-    m_redo.clear();
+    loadUndo();
     QFile last(m_directory + "/.last");
     if (remember && last.open(QIODevice::WriteOnly))
         last.write(m_file.toUtf8());
@@ -187,19 +214,66 @@ void Backend::renameProject(const QString &name, const QString &number) {
 
 // Changes --------------------------------------------------------------------
 
+bool Backend::locked(const std::function<bool()> &body) {
+    if (m_file.isEmpty())
+        return false;
+    // The command line and the window both rewrite the whole file. The lock
+    // makes the second one wait, then re-read, so neither save erases the other.
+    QLockFile lock(m_file + ".lock");
+    lock.setStaleLockTime(30000);
+    if (!lock.tryLock(5000)) {
+        reportError(tr("Someone else is saving this project. Try again."));
+        return false;
+    }
+    if (!adoptDisk())
+        return false;
+    return body();
+}
+
+bool Backend::adoptDisk() {
+    QFile file(m_file);
+    if (!file.open(QIODevice::ReadOnly))
+        return true;
+    const QByteArray contents = file.readAll();
+    if (contents == m_saved)
+        return true;
+    Project project;
+    QString error;
+    if (!ProjectStore::load(m_file, project, &error)) {
+        reportError(error);
+        return false;
+    }
+    m_project = project;
+    m_saved = contents;
+    loadUndo();
+    return true;
+}
+
 bool Backend::change(const std::function<bool(Project &)> &edit) {
     if (!hasProject())
         return false;
-    const QJsonObject before = m_project.toJson();
-    Project edited = m_project;
-    if (!edit(edited) || edited.toJson() == before)
-        return false;
-    m_project = edited;
-    m_undo.append(before);
-    m_redo.clear();
-    save();
-    emit projectChanged();
-    return true;
+    bool changed = false;
+    const bool ok = locked([&] {
+        const QJsonObject before = m_project.toJson();
+        Project edited = m_project;
+        if (!edit(edited) || edited.toJson() == before)
+            return true;
+        m_project = edited;
+        m_undo.append(before);
+        while (m_undo.size() > 50)
+            m_undo.removeFirst();
+        m_redo.clear();
+        if (!save()) {
+            m_project = Project::fromJson(before);
+            m_undo.removeLast();
+            return false;
+        }
+        changed = true;
+        return true;
+    });
+    if (changed)
+        emit projectChanged();
+    return ok && changed;
 }
 
 bool Backend::save() {
@@ -210,27 +284,83 @@ bool Backend::save() {
     }
     QFile file(m_file);
     m_saved = file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+    saveUndo();
     refreshProjects();
     watch();
     return true;
 }
 
-void Backend::undo() {
-    if (m_undo.isEmpty())
+QString undoPath(const QString &projectFile) { return projectFile + ".undo"; }
+
+void Backend::saveUndo() {
+    QJsonArray undo, redo;
+    for (const QJsonObject &snapshot : m_undo)
+        undo.append(snapshot);
+    for (const QJsonObject &snapshot : m_redo)
+        redo.append(snapshot);
+    QSaveFile file(undoPath(m_file));
+    if (!file.open(QIODevice::WriteOnly)
+        || file.write(QJsonDocument(QJsonObject{{"undo", undo}, {"redo", redo}}).toJson()) < 0 || !file.commit())
+        reportError(tr("Could not save the undo history for %1.").arg(m_file));
+}
+
+void Backend::loadUndo() {
+    m_undo.clear();
+    m_redo.clear();
+    const QFileInfo project(m_file);
+    const QFileInfo side(undoPath(m_file));
+    if (!side.exists())
         return;
-    m_redo.append(m_project.toJson());
-    m_project = Project::fromJson(m_undo.takeLast());
-    save();
-    emit projectChanged();
+    // A hand edit touches the project and not the sidecar. Restoring that
+    // stack would throw the hand edit away, so drop it instead.
+    if (project.lastModified() > side.lastModified().addMSecs(1500))
+        return;
+    QFile file(side.filePath());
+    if (!file.open(QIODevice::ReadOnly))
+        return;
+    const QJsonObject object = QJsonDocument::fromJson(file.readAll()).object();
+    for (const QJsonValue &value : object["undo"].toArray())
+        if (value.isObject())
+            m_undo.append(value.toObject());
+    for (const QJsonValue &value : object["redo"].toArray())
+        if (value.isObject())
+            m_redo.append(value.toObject());
+}
+
+void Backend::undo() {
+    if (!hasProject())
+        return;
+    bool changed = false;
+    locked([&] {
+        if (m_undo.isEmpty())
+            return true;
+        m_redo.append(m_project.toJson());
+        m_project = Project::fromJson(m_undo.takeLast());
+        if (!save())
+            return false;
+        changed = true;
+        return true;
+    });
+    if (changed)
+        emit projectChanged();
 }
 
 void Backend::redo() {
-    if (m_redo.isEmpty())
+    if (!hasProject())
         return;
-    m_undo.append(m_project.toJson());
-    m_project = Project::fromJson(m_redo.takeLast());
-    save();
-    emit projectChanged();
+    bool changed = false;
+    locked([&] {
+        if (m_redo.isEmpty())
+            return true;
+        m_undo.append(m_project.toJson());
+        m_project = Project::fromJson(m_redo.takeLast());
+        if (!save())
+            return false;
+        changed = true;
+        return true;
+    });
+    if (changed)
+        emit projectChanged();
 }
 
 Item *Backend::find(Project &project, const QString &code) {
@@ -300,6 +430,19 @@ void Backend::moveParty(const QString &name, int step) {
     });
 }
 
+void Backend::setDefaultDays(int rfi, int submittal, int resubmit) {
+    if (rfi < 0 || submittal < 0 || resubmit < 0 || rfi > 365 || submittal > 365 || resubmit > 365) {
+        reportError(tr("Days must be between 0 and 365."));
+        return;
+    }
+    change([&](Project &project) {
+        project.rfiDays = rfi;
+        project.submittalDays = submittal;
+        project.resubmitDays = resubmit;
+        return true;
+    });
+}
+
 // Items ----------------------------------------------------------------------
 
 QString Backend::addItem(const QString &type, const QString &title, const QString &from, const QString &to,
@@ -307,10 +450,10 @@ QString Backend::addItem(const QString &type, const QString &title, const QStrin
     if (!hasProject() || !isItemType(type))
         return {};
     QString code;
-    change([&](Project &project) {
+    const bool added = change([&](Project &project) {
         Item item;
         item.type = type;
-        item.number = project.nextNumber(type);
+        item.number = project.takeNumber(type);
         item.title = title.trimmed();
         item.created = today();
         // The first party raises items and the second answers them, which is
@@ -319,11 +462,13 @@ QString Backend::addItem(const QString &type, const QString &title, const QStrin
         const QString receiver = !to.isEmpty() ? to : project.parties.value(1, sender);
         item.ballInCourt = receiver;
         item.due = today().addDays(days >= 0 ? days : project.defaultDays(type));
-        item.history.append({today(), sender, receiver, {}, "submitted"});
+        item.history.append({today(), sender, receiver, {}, "submitted", {}, item.due});
         project.items.append(item);
         code = item.code();
         return true;
     });
+    if (!added)
+        code.clear();
     if (!code.isEmpty())
         emit itemAdded(code);
     return code;
@@ -332,12 +477,19 @@ QString Backend::addItem(const QString &type, const QString &title, const QStrin
 QVariantMap Backend::itemMap(const Item &item) const {
     QVariantList history;
     for (const Event &event : item.history)
-        history.append(QVariantMap{{"date", event.date.toString(Qt::ISODate)}, {"from", event.from},
-                                   {"to", event.to}, {"note", event.note}, {"action", event.action}});
+        history.append(QVariantMap{{"date", event.date.toString(Qt::ISODate)},
+                                   {"from", event.from},
+                                   {"to", event.to},
+                                   {"note", event.note},
+                                   {"action", event.action},
+                                   {"answer", event.answer},
+                                   {"due", event.due.toString(Qt::ISODate)}});
     QVariantList sheets;
-    for (const SheetLink &link : item.sheets)
-        sheets.append(QVariantMap{{"file", link.file}, {"fileName", QFileInfo(link.file).fileName()},
-                                  {"sheet", link.sheet}, {"exists", QFileInfo::exists(link.file)}});
+    for (const SheetLink &link : item.sheets) {
+        const QString file = resolvePath(link.file);
+        sheets.append(QVariantMap{{"file", file}, {"fileName", QFileInfo(file).fileName()},
+                                  {"sheet", link.sheet}, {"exists", QFileInfo::exists(file)}});
+    }
     const QDate held = item.history.isEmpty() ? item.created : item.history.last().date;
     return {{"code", item.code()},
             {"type", item.type},
@@ -432,7 +584,11 @@ void Backend::shiftDue(const QString &code, int days) {
         Item *item = find(project, code);
         if (!item || !item->isOpen())
             return false;
-        item->due = (item->due.isValid() ? item->due : today()).addDays(days);
+        const QDate due = (item->due.isValid() ? item->due : today()).addDays(days);
+        if (due == item->due)
+            return false;
+        item->due = due;
+        item->history.append({today(), item->ballInCourt, item->ballInCourt, {}, "due", {}, due});
         return true;
     });
 }
@@ -457,9 +613,14 @@ void Backend::passTo(const QString &code, const QString &party, int days, const 
         Item *item = find(project, code);
         if (!item || !item->isOpen())
             return false;
-        item->history.append({today(), item->ballInCourt, party, note.trimmed(), {}});
+        if (party == item->ballInCourt) {
+            reportError(tr("%1 already holds %2.").arg(party, item->code()));
+            return false;
+        }
+        const QDate due = today().addDays(qMax(0, days));
+        item->history.append({today(), item->ballInCourt, party, note.trimmed(), {}, {}, due});
         item->ballInCourt = party;
-        item->due = today().addDays(qMax(0, days));
+        item->due = due;
         return true;
     });
 }
@@ -469,15 +630,31 @@ void Backend::closeItem(const QString &code, const QString &action, const QStrin
         Item *item = find(project, code);
         if (!item || !item->isOpen() || !::closingActions(item->type).contains(action))
             return false;
-        item->answer = answer;
+        const QString text = answer.trimmed();
+        // Withdrawn can be silent. A revision needs a comment or a note.
+        // Anything else that closes the item needs the answer itself.
+        if (action == "revise-resubmit") {
+            if (text.isEmpty() && note.trimmed().isEmpty()) {
+                reportError(tr("Write what has to change."));
+                return false;
+            }
+        } else if (action != "withdrawn" && text.isEmpty()) {
+            reportError(item->type == "rfi" ? tr("Write the answer first.") : tr("Write the review comments first."));
+            return false;
+        }
+        if (!text.isEmpty())
+            item->answer = text;
         const QString back = item->originator().isEmpty() ? project.parties.value(0) : item->originator();
-        item->history.append({today(), item->ballInCourt, back, note.trimmed(), action});
+        QDate due;
+        if (action == "revise-resubmit")
+            due = today().addDays(project.resubmitDays);
+        item->history.append({today(), item->ballInCourt, back, note.trimmed(), action, text, due});
         // A submittal sent back for revision stays open as the next revision,
         // in the hands of whoever submitted it.
         if (action == "revise-resubmit") {
             ++item->revision;
             item->ballInCourt = back;
-            item->due = today().addDays(project.defaultDays(item->type));
+            item->due = due;
             return true;
         }
         item->action = action;
@@ -494,11 +671,11 @@ void Backend::reopen(const QString &code) {
             return false;
         // Back with whoever closed it.
         const QString holder = item->history.isEmpty() ? project.parties.value(1) : item->history.last().from;
-        item->history.append({today(), {}, holder, {}, "reopened"});
         item->ballInCourt = holder;
         item->closed = QDate();
         item->action.clear();
         item->due = today().addDays(project.defaultDays(item->type));
+        item->history.append({today(), {}, holder, {}, "reopened", {}, item->due});
         return true;
     });
 }
@@ -551,7 +728,9 @@ void Backend::listSheets(const QString &code, const QString &file) {
         m_listingSheets = false;
         emit listingSheetsChanged();
         if (status != QProcess::NormalExit || exitCode != 0) {
-            const QString message = QString::fromLocal8Bit(process->readAllStandardError()).trimmed();
+            const QString message = status == QProcess::CrashExit
+                                        ? tr("Lintel took too long")
+                                        : QString::fromLocal8Bit(process->readAllStandardError()).trimmed();
             reportError(tr("Lintel could not read %1: %2").arg(QFileInfo(file).fileName(), message));
             return;
         }
@@ -568,18 +747,25 @@ void Backend::listSheets(const QString &code, const QString &file) {
         }
         emit sheetsListed(code, file, sheets);
     });
+    // A hung lintel must not leave the spinner up for the rest of the session.
+    QTimer::singleShot(20000, process, [process] {
+        if (process->state() != QProcess::NotRunning)
+            process->kill();
+    });
     process->start(m_lintel, {"sheets", file, "--json"});
 }
 
 void Backend::addSheetLink(const QString &code, const QString &file, const QString &sheet) {
+    const QString stored = portablePath(file);
+    const QString resolved = resolvePath(stored);
     change([&](Project &project) {
         Item *item = find(project, code);
-        if (!item || sheet.isEmpty())
+        if (!item || sheet.isEmpty() || stored.isEmpty())
             return false;
         for (const SheetLink &link : item->sheets)
-            if (link.file == file && link.sheet == sheet)
+            if (resolvePath(link.file) == resolved && link.sheet == sheet)
                 return false;
-        item->sheets.append({file, sheet});
+        item->sheets.append({stored, sheet});
         return true;
     });
 }
@@ -594,22 +780,51 @@ void Backend::removeSheetLink(const QString &code, int index) {
     });
 }
 
+void Backend::probeLintel() {
+    if (m_lintelJumps >= 0 || m_lintelProbe)
+        return;
+    auto *process = new QProcess(this);
+    m_lintelProbe = process;
+    connect(process, &QProcess::finished, this, [this, process](int, QProcess::ExitStatus status) {
+        // A missing lintel is not "doesn't support --sheet": installing it
+        // later in this session should still be able to jump to the sheet.
+        if (status == QProcess::NormalExit)
+            m_lintelJumps = process->readAllStandardOutput().contains("--sheet")
+                                    || process->readAllStandardError().contains("--sheet")
+                                ? 1
+                                : 0;
+        process->deleteLater();
+        if (m_lintelProbe == process)
+            m_lintelProbe = nullptr;
+    });
+    connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart)
+            return;
+        process->deleteLater();
+        if (m_lintelProbe == process)
+            m_lintelProbe = nullptr;
+    });
+    QTimer::singleShot(3000, process, [process] {
+        if (process->state() != QProcess::NotRunning)
+            process->kill();
+    });
+    process->start(m_lintel, {"open", "--help"});
+}
+
 void Backend::openSheet(const QString &file, const QString &sheet) {
-    if (!QFileInfo::exists(file)) {
-        reportError(tr("%1 isn't there any more.").arg(file));
+    const QString path = resolvePath(file);
+    if (!QFileInfo::exists(path)) {
+        reportError(tr("%1 isn't there any more.").arg(path));
         return;
     }
-    // Lintel opens straight to the sheet where it knows how; otherwise it
-    // opens the set.
-    if (m_lintelJumps < 0) {
-        QProcess help;
-        help.start(m_lintel, {"open", "--help"});
-        m_lintelJumps = help.waitForFinished(3000) && help.readAllStandardOutput().contains("--sheet") ? 1 : 0;
-    }
+    // Ask once, off the UI thread. Until the answer arrives, open the set;
+    // the next open jumps to the sheet if this Lintel knows how.
+    if (m_lintelJumps < 0)
+        probeLintel();
     QStringList arguments{"open"};
     if (m_lintelJumps == 1 && !sheet.isEmpty())
         arguments << "--sheet" << sheet;
-    arguments << file;
+    arguments << path;
     if (!QProcess::startDetached(m_lintel, arguments))
         reportError(tr("Joist opens drawing sets with Lintel, which isn't installed."));
 }

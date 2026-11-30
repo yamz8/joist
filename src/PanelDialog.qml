@@ -10,7 +10,7 @@ Dialog {
     modal: true
     padding: 20
     topPadding: 8
-    Material.roundedScale: theme.radius
+    Material.roundedScale: theme.materialRadius
 
     background: Rectangle {
         color: "#17171a"
