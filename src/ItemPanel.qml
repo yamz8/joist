@@ -10,7 +10,7 @@ Rectangle {
     property var item: null
     readonly property bool rfi: item !== null && item.type === "rfi"
     color: "#111114"
-    Material.roundedScale: theme.radius
+    Material.roundedScale: theme.materialRadius
 
     function editTitle() {
         Qt.callLater(() => { title.forceActiveFocus(); title.selectAll() })
@@ -54,7 +54,11 @@ Rectangle {
             else if (editing && text !== value)
                 backend.setField(editing, area.field, text)
         }
-        Keys.onEscapePressed: win.leaveField()
+        Keys.onEscapePressed: {
+            text = value
+            editing = ""
+            win.leaveField()
+        }
     }
 
     ScrollView {
@@ -304,7 +308,13 @@ Rectangle {
                             let line = e.from && e.to ? qsTr("%1 → %2").arg(e.from).arg(e.to) : (e.to || e.from)
                             if (e.action)
                                 line = win.actionText(e.action) + " · " + line
-                            return e.note ? line + "\n" + e.note : line
+                            if (e.due)
+                                line += " · " + win.date(e.due)
+                            if (e.note)
+                                line += "\n" + e.note
+                            if (e.answer)
+                                line += "\n" + e.answer
+                            return line
                         }
                     }
                 }

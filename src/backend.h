@@ -12,6 +12,7 @@
 
 class FilePicker;
 class Notifier;
+class QProcess;
 
 // The open project, its items, and every change to them, for the window.
 // Every change saves at once and can be undone; a change made outside the
@@ -24,6 +25,9 @@ class Backend : public QObject {
     Q_PROPERTY(QString projectName READ projectName NOTIFY projectChanged)
     Q_PROPERTY(QString projectNumber READ projectNumber NOTIFY projectChanged)
     Q_PROPERTY(QStringList parties READ parties NOTIFY projectChanged)
+    Q_PROPERTY(int rfiDays READ rfiDays NOTIFY projectChanged)
+    Q_PROPERTY(int submittalDays READ submittalDays NOTIFY projectChanged)
+    Q_PROPERTY(int resubmitDays READ resubmitDays NOTIFY projectChanged)
     Q_PROPERTY(QVariantList items READ items NOTIFY projectChanged)
     Q_PROPERTY(QVariantList board READ board NOTIFY projectChanged)
     Q_PROPERTY(bool canUndo READ canUndo NOTIFY projectChanged)
@@ -34,6 +38,7 @@ class Backend : public QObject {
 
 public:
     explicit Backend(FilePicker *picker, const QString &directory = {}, QObject *parent = nullptr);
+    ~Backend() override;
 
     // For tests: a fixed day, a fake lintel, and where notifications go.
     void setToday(const QDate &today);
@@ -59,7 +64,9 @@ public:
     // Opens the project used last time, or the only one there is.
     void openLast();
 
-    Q_INVOKABLE bool createProject(const QString &name, const QString &number);
+    // parties, when empty, is Contractor, Architect, Owner — stored in English,
+    // whatever language the window is speaking.
+    Q_INVOKABLE bool createProject(const QString &name, const QString &number, const QStringList &parties = {});
     // remember makes it the project the window opens with next time.
     Q_INVOKABLE bool openProject(const QString &file, bool remember = true);
     Q_INVOKABLE void renameProject(const QString &name, const QString &number);
@@ -68,6 +75,7 @@ public:
     Q_INVOKABLE bool removeParty(const QString &name);
     Q_INVOKABLE bool renameParty(const QString &from, const QString &to);
     Q_INVOKABLE void moveParty(const QString &name, int step);
+    Q_INVOKABLE void setDefaultDays(int rfi, int submittal, int resubmit);
 
     // Returns the new item's code, or empty. Without a route it goes from the
     // first party to the second, due after the project's usual days.
@@ -91,6 +99,9 @@ public:
     Q_INVOKABLE QString typeLabel(const QString &type) const;
     Q_INVOKABLE QString statusLabel(const QVariantMap &item) const;
     Q_INVOKABLE int defaultDays(const QString &type) const { return m_project.defaultDays(type); }
+    int rfiDays() const { return m_project.rfiDays; }
+    int submittalDays() const { return m_project.submittalDays; }
+    int resubmitDays() const { return m_project.resubmitDays; }
 
     // Picks a drawing set, then asks Lintel for its sheets: sheetsListed.
     Q_INVOKABLE void linkSheet(const QString &code);
@@ -120,12 +131,20 @@ signals:
 
 private:
     bool change(const std::function<bool(Project &)> &edit);
+    // Holds the project lock, re-reads the file if a command-line edit landed
+    // first, then runs body. False when the lock or the re-read fails.
+    bool locked(const std::function<bool()> &body);
     Item *find(Project &project, const QString &code);
     bool save();
+    void saveUndo();
+    void loadUndo();
+    // Pulls in a save made by another process since we last read the file.
+    bool adoptDisk();
     void refreshProjects();
     void watch();
     void reloadFromDisk();
     void listSheets(const QString &code, const QString &file);
+    void probeLintel();
     void saveTo(const QUrl &url);
     QVariantMap itemMap(const Item &item) const;
 
@@ -142,6 +161,7 @@ private:
     QString m_lintel = "lintel";
     bool m_listingSheets = false;
     int m_lintelJumps = -1; // Whether lintel open takes --sheet; -1 until asked.
+    QProcess *m_lintelProbe = nullptr;
     QString m_pendingLink;   // The item a picked PDF links to.
     QString m_pendingExport; // "rfi", "submittal", "board", or an item's code.
     QFileSystemWatcher m_watcher;

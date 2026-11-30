@@ -47,10 +47,15 @@ public:
         m_writer.setTitle(title);
         m_writer.setCreator("Joist");
         m_painter.begin(&m_writer);
+        m_rtl = QLocale().textDirection() == Qt::RightToLeft;
+        if (m_rtl)
+            m_painter.setLayoutDirection(Qt::RightToLeft);
         m_width = m_writer.width();
         m_bottom = m_writer.height() - 22;
         startPage();
     }
+
+    bool rtl() const { return m_rtl; }
 
     bool finish() { return m_painter.end(); }
 
@@ -79,6 +84,14 @@ public:
 
     void text(const QRectF &rect, const QString &text, const QFont &font, const QColor &color = Ink,
               int flags = Qt::AlignLeft | Qt::AlignVCenter) {
+        // AlignLeft and AlignRight are physical. In a right-to-left document
+        // they swap, so a header that sat on the right sits on the left.
+        if (m_rtl) {
+            if (flags & Qt::AlignLeft)
+                flags = (flags & ~Qt::AlignLeft) | Qt::AlignRight;
+            else if (flags & Qt::AlignRight)
+                flags = (flags & ~Qt::AlignRight) | Qt::AlignLeft;
+        }
         m_painter.setFont(font);
         m_painter.setPen(color);
         m_painter.drawText(rect, flags, text);
@@ -97,6 +110,8 @@ public:
             QTextLayout layout(part, font, &m_writer);
             QTextOption option;
             option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+            option.setTextDirection(m_rtl ? Qt::RightToLeft : Qt::LeftToRight);
+            option.setAlignment(m_rtl ? Qt::AlignRight : Qt::AlignLeft);
             layout.setTextOption(option);
             layout.beginLayout();
             QList<QTextLine> lines;
@@ -152,6 +167,7 @@ private:
     qreal m_bottom = 0;
     qreal m_y = 0;
     int m_page = 0;
+    bool m_rtl = false;
 };
 
 struct Column {
@@ -170,11 +186,12 @@ void table(Document &document, const QList<Column> &columns, const QList<const I
 
     auto header = [&] {
         document.painter().fillRect(QRectF(0, document.y(), document.width(), 16), Shade);
-        qreal x = 0;
+        qreal cursor = 0;
         for (const Column &column : columns) {
             const qreal width = column.width * document.width();
+            const qreal x = document.rtl() ? document.width() - cursor - width : cursor;
             document.text(QRectF(x + pad, document.y(), width - 2 * pad, 16), column.title.toUpper(), headerFont, Muted);
-            x += width;
+            cursor += width;
         }
         document.y() += 16;
     };
@@ -191,16 +208,17 @@ void table(Document &document, const QList<Column> &columns, const QList<const I
             }
         if (document.ensure(height))
             header();
-        qreal x = 0;
+        qreal cursor = 0;
         for (const Column &column : columns) {
             const qreal width = column.width * document.width();
+            const qreal x = document.rtl() ? document.width() - cursor - width : cursor;
             const QString value = column.value(*item);
             // The status is always the last column, and goes red when late.
             const bool late = item->isOverdue(today) && &column == &columns.last();
             document.text(QRectF(x + pad, document.y() + 3, width - 2 * pad, height - 6), value,
                           late ? document.font(8.5, true) : cellFont, late ? Late : Ink,
                           Qt::AlignLeft | Qt::AlignTop | (column.wraps ? Qt::TextWordWrap : 0));
-            x += width;
+            cursor += width;
         }
         document.y() += height;
         document.rule(document.y());
@@ -394,10 +412,19 @@ bool PdfExport::writeForm(const Project &project, const Item &item, const QDate 
         if (!item.history.isEmpty()) {
             document.heading(tr("History"));
             for (const Event &event : item.history) {
-                QString line = tr("%1  %2 to %3").arg(date(event.date), event.from, event.to);
+                QStringList bits{date(event.date)};
+                if (!event.action.isEmpty())
+                    bits << Labels::action(event.action);
+                if (!event.from.isEmpty() || !event.to.isEmpty())
+                    bits << tr("%1 to %2").arg(event.from, event.to);
+                if (event.due.isValid())
+                    bits << tr("due %1").arg(date(event.due));
+                QString line = bits.join(QStringLiteral("  "));
                 if (!event.note.isEmpty())
                     line += " — " + event.note;
                 document.paragraph(line, document.font(9));
+                if (!event.answer.isEmpty())
+                    document.paragraph(event.answer, document.font(9), 12, Muted);
             }
         }
 
@@ -406,10 +433,13 @@ bool PdfExport::writeForm(const Project &project, const Item &item, const QDate 
         document.y() += 36;
         const QFont small = document.font(8);
         document.painter().setPen(QPen(Ink, 0.6));
-        document.painter().drawLine(QPointF(0, document.y()), QPointF(document.width() * 0.55, document.y()));
-        document.painter().drawLine(QPointF(document.width() * 0.65, document.y()), QPointF(document.width(), document.y()));
-        document.text(QRectF(0, document.y() + 2, 200, 12), rfi ? tr("Answered by") : tr("Reviewed by"), small, Muted);
-        document.text(QRectF(document.width() * 0.65, document.y() + 2, 200, 12), tr("Date"), small, Muted);
+        const qreal signX = document.rtl() ? document.width() * 0.45 : 0;
+        const qreal dateX = document.rtl() ? 0 : document.width() * 0.65;
+        document.painter().drawLine(QPointF(signX, document.y()), QPointF(signX + document.width() * 0.55, document.y()));
+        document.painter().drawLine(QPointF(dateX, document.y()),
+                                    QPointF(dateX + document.width() * 0.35, document.y()));
+        document.text(QRectF(signX, document.y() + 2, 200, 12), rfi ? tr("Answered by") : tr("Reviewed by"), small, Muted);
+        document.text(QRectF(dateX, document.y() + 2, 200, 12), tr("Date"), small, Muted);
         return document.finish();
     });
 }

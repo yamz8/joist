@@ -5,6 +5,7 @@
 #include <QtTest>
 
 #include "backend.h"
+#include "cli.h"
 #include "filepicker.h"
 #include "labels.h"
 #include "notifier.h"
@@ -73,7 +74,7 @@ private slots:
         item.created = today;
         item.due = today.addDays(7);
         item.ballInCourt = "Architect";
-        item.history.append(Event{today, "Contractor", "Architect", "note", "submitted"});
+        item.history.append(Event{today, "Contractor", "Architect", "note", "submitted", {}, {}});
         item.sheets.append(SheetLink{"/plans/set.pdf", "A-101"});
         project.items.append(item);
 
@@ -136,7 +137,7 @@ private slots:
         QVERIFY(item["open"].toBool());
         QCOMPARE(item["revision"].toInt(), 1);
         QCOMPARE(item["ballInCourt"].toString(), QString("Contractor"));
-        QCOMPARE(item["due"].toString(), today.addDays(14).toString(Qt::ISODate));
+        QCOMPARE(item["due"].toString(), today.addDays(7).toString(Qt::ISODate));
         // An RFI can't be approved.
         const QString rfi = backend.addItem("rfi");
         backend.closeItem(rfi, "approved", "", "");
@@ -389,7 +390,8 @@ private slots:
             for (auto it = object.begin(); it != object.end(); ++it) {
                 const QString key = it.key().section('|', 0, 0);
                 const auto placeholders = [&](const QString &text, const QString &where) {
-                    for (const QString &marker : {"%1", "%2", "%3", "%n"})
+                    const QStringList markers{"%1", "%2", "%3", "%n"};
+                    for (const QString &marker : markers)
                         QVERIFY2(key.contains(marker) == text.contains(marker),
                                  qPrintable(name + ": " + where + " " + it.key() + " → " + text));
                 };
@@ -413,6 +415,178 @@ private slots:
         const QStringList shipped = QDir(QStringLiteral(SRCDIR) + "/i18n").entryList({"*.json"});
         const QStringList compiled = QDir(":/i18n").entryList({"*.json"});
         QCOMPARE(compiled, shipped);
+    }
+
+    void numbersAreNotReused()
+    {
+        QTemporaryDir dir;
+        Backend backend(nullptr, dir.path());
+        backend.setToday(today);
+        QVERIFY(backend.createProject("Clinic", ""));
+        const QString first = backend.addItem("rfi", "First");
+        const QString second = backend.addItem("rfi", "Second");
+        QCOMPARE(second, QString("RFI-002"));
+        backend.deleteItem(second);
+        QCOMPARE(backend.addItem("rfi", "Third"), QString("RFI-003"));
+        QVERIFY(!backend.item(first).isEmpty());
+    }
+
+    void answersStayInTheHistory()
+    {
+        QTemporaryDir dir;
+        Backend backend(nullptr, dir.path());
+        backend.setToday(today);
+        QVERIFY(backend.createProject("Clinic", ""));
+        const QString code = backend.addItem("rfi", "Slab");
+        backend.closeItem(code, "answered", "Use 5/S-302.", "");
+        backend.reopen(code);
+        backend.closeItem(code, "answered", "Use 6/S-302.", "");
+        const QVariantList history = backend.item(code)["history"].toList();
+        QCOMPARE(history.at(1).toMap()["answer"].toString(), QString("Use 5/S-302."));
+        QCOMPARE(backend.item(code)["answer"].toString(), QString("Use 6/S-302."));
+        // An answer with no words is not a close.
+        const QString open = backend.addItem("rfi", "Open");
+        backend.closeItem(open, "answered", "  ", "");
+        QVERIFY(backend.item(open)["open"].toBool());
+        QVERIFY(backend.error().contains("answer"));
+    }
+
+    void dueChangesAreRecorded()
+    {
+        QTemporaryDir dir;
+        Backend backend(nullptr, dir.path());
+        backend.setToday(today);
+        QVERIFY(backend.createProject("Clinic", ""));
+        const QString code = backend.addItem("rfi", "Slab");
+        backend.shiftDue(code, 2);
+        const QVariantMap event = backend.item(code)["history"].toList().last().toMap();
+        QCOMPARE(event["action"].toString(), QString("due"));
+        QCOMPARE(event["due"].toString(), today.addDays(9).toString(Qt::ISODate));
+        backend.passTo(code, "Architect", 3, "");
+        QVERIFY(!backend.error().isEmpty());
+        QCOMPARE(backend.item(code)["ballInCourt"].toString(), QString("Architect"));
+    }
+
+    void concurrentEditsBothLand()
+    {
+        QTemporaryDir dir;
+        Backend window(nullptr, dir.path());
+        window.setToday(today);
+        QVERIFY(window.createProject("Clinic", ""));
+        Backend cli(nullptr, dir.path());
+        cli.setToday(today);
+        QVERIFY(cli.openProject(window.projectFile(), false));
+        window.addItem("rfi", "From the window");
+        cli.addItem("rfi", "From the command line");
+        Project saved;
+        QVERIFY(ProjectStore::load(window.projectFile(), saved, nullptr));
+        QCOMPARE(saved.items.size(), 2);
+        // The window reloads the command-line add, and can undo either one.
+        QTRY_COMPARE(window.items().size(), 2);
+        QVERIFY(window.canUndo());
+    }
+
+    void sheetLinksArePortable()
+    {
+        QTemporaryDir dir;
+        Backend backend(nullptr, dir.path());
+        backend.setToday(today);
+        QVERIFY(backend.createProject("Clinic", ""));
+        const QString code = backend.addItem("rfi", "Slab");
+        const QString homeFile = QDir::homePath() + "/plans/set.pdf";
+        backend.addSheetLink(code, homeFile, "A-101");
+        Project saved;
+        QVERIFY(ProjectStore::load(backend.projectFile(), saved, nullptr));
+        QCOMPARE(saved.items.first().sheets.first().file, QString("~/plans/set.pdf"));
+        QCOMPARE(backend.item(code)["sheets"].toList().first().toMap()["file"].toString(), homeFile);
+    }
+
+    void defaultPartiesStayEnglish()
+    {
+        QTemporaryDir dir;
+        write(dir.filePath("language"), "fr\n");
+        Translator translator(dir.filePath("language"), QStringLiteral(SRCDIR) + "/i18n");
+        QCoreApplication::instance()->installTranslator(&translator);
+        Backend backend(nullptr, dir.filePath("projects"));
+        QVERIFY(backend.createProject("Clinique", ""));
+        QCOMPARE(backend.parties(), QStringList({"Contractor", "Architect", "Owner"}));
+        QCoreApplication::instance()->removeTranslator(&translator);
+    }
+
+    void materialRadiusSnapsToAScale()
+    {
+        QCOMPARE(Theme::materialRadiusFor(0), 0);
+        QCOMPARE(Theme::materialRadiusFor(6), 8);
+        QCOMPARE(Theme::materialRadiusFor(10), 12);
+        QCOMPARE(Theme::materialRadiusFor(28), 28);
+    }
+
+    void languageFileFollowsXdg()
+    {
+        const QByteArray previous = qgetenv("XDG_CONFIG_HOME");
+        const QByteArray override = qgetenv("OMARCHY_LANGUAGE_FILE");
+        qunsetenv("OMARCHY_LANGUAGE_FILE");
+        qputenv("XDG_CONFIG_HOME", "/tmp/joist-xdg");
+        QCOMPARE(Translator::languageFilePath(), QString("/tmp/joist-xdg/omarchy/language"));
+        qputenv("OMARCHY_LANGUAGE_FILE", "/tmp/joist-language");
+        QCOMPARE(Translator::languageFilePath(), QString("/tmp/joist-language"));
+        if (previous.isEmpty())
+            qunsetenv("XDG_CONFIG_HOME");
+        else
+            qputenv("XDG_CONFIG_HOME", previous);
+        if (override.isEmpty())
+            qunsetenv("OMARCHY_LANGUAGE_FILE");
+        else
+            qputenv("OMARCHY_LANGUAGE_FILE", override);
+    }
+
+    void notificationsDistinguishDueToday()
+    {
+        QTemporaryDir dir;
+        const QString log = dir.filePath("sent.log");
+        const QString command = script(dir, "notify-send", "echo \"$@\" >> '" + log.toUtf8() + "'\n");
+        Backend backend(nullptr, dir.filePath("projects"));
+        backend.setToday(today);
+        QVERIFY(backend.createProject("Clinic", ""));
+        for (int i = 0; i < 4; ++i)
+            backend.addItem("rfi", QString("Due %1").arg(i), {}, {}, 0);
+        const auto overdue = Notifier::overdueItems(ProjectStore::files(dir.filePath("projects")), today);
+        QCOMPARE(overdue.size(), 4);
+        QCOMPARE(overdue.first().daysLate, 0);
+        Notifier notifier(dir.filePath("state.json"), command);
+        QString error;
+        QVERIFY(notifier.notify(overdue, today, &error));
+        QFile sent(log);
+        QVERIFY(sent.open(QIODevice::ReadOnly));
+        const QString text = QString::fromUtf8(sent.readAll());
+        QVERIFY(text.contains("items due today"));
+        QVERIFY(text.contains("--urgency=normal"));
+        QVERIFY(!text.contains("overdue"));
+    }
+
+    void cliRejectsGarbageAndEdits()
+    {
+        QTemporaryDir dir;
+        qputenv("JOIST_PROJECTS", dir.path().toUtf8());
+        QCOMPARE(runCli({"joist", "new", "Empty", "--party", "   "}), 1);
+        QCOMPARE(ProjectStore::files(dir.path()).size(), 0);
+        QCOMPARE(runCli({"joist", "new", "Clinic", "-n", "2417"}), 0);
+        QCOMPARE(runCli({"joist", "add", "rfi", "Bad", "-p", "2417", "--due-in", "nope"}), 1);
+        QCOMPARE(runCli({"joist", "add", "rfi", "Neg", "-p", "2417", "--due-in", "-3"}), 1);
+        QCOMPARE(runCli({"joist", "add", "rfi", "Slab", "-p", "2417"}), 0);
+        QCOMPARE(runCli({"joist", "edit", "RFI-1", "-p", "2417", "--title", "Slab edge"}), 0);
+        QCOMPARE(runCli({"joist", "party", "add", "Structural Engineer", "-p", "2417"}), 0);
+        QCOMPARE(runCli({"joist", "close", "RFI-1", "answered", "-p", "2417"}), 1);
+        QCOMPARE(runCli({"joist", "close", "RFI-1", "answered", "-p", "2417", "--answer", "Use 5/S-302."}), 0);
+        QCOMPARE(runCli({"joist", "undo", "-p", "2417"}), 0);
+        Backend backend(nullptr, dir.path());
+        QVERIFY(backend.openProject(ProjectStore::find(dir.path(), "2417"), false));
+        QVERIFY(backend.item("RFI-1")["open"].toBool());
+        QCOMPARE(backend.item("RFI-1")["title"].toString(), QString("Slab edge"));
+        QCOMPARE(classifyInvocation("lst"), Invocation::Unknown);
+        QCOMPARE(classifyInvocation("2417"), Invocation::Window);
+        QCOMPARE(classifyInvocation("edit"), Invocation::Command);
+        qunsetenv("JOIST_PROJECTS");
     }
 
     void launcherCommentsMatchTheCatalogs()

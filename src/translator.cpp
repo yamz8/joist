@@ -11,7 +11,7 @@
 
 Translator::Translator(const QString &languageFile, const QString &catalogDirectory, QObject *parent)
     : QTranslator(parent),
-      m_languageFile(languageFile.isEmpty() ? QDir::homePath() + "/.config/omarchy/language" : languageFile),
+      m_languageFile(languageFile.isEmpty() ? languageFilePath() : languageFile),
       m_catalogDirectory(catalogDirectory) {
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(80);
@@ -22,6 +22,14 @@ Translator::Translator(const QString &languageFile, const QString &catalogDirect
 }
 
 // One registry code on the first line; anything else, or no file, is English.
+QString Translator::languageFilePath() {
+    const QString override = qEnvironmentVariable("OMARCHY_LANGUAGE_FILE");
+    if (!override.isEmpty())
+        return override;
+    const QString config = qEnvironmentVariable("XDG_CONFIG_HOME");
+    return (config.isEmpty() ? QDir::homePath() + "/.config" : config) + "/omarchy/language";
+}
+
 QString Translator::readLanguage(const QString &path) {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))

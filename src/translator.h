@@ -29,6 +29,9 @@ public:
                       int n = -1) const override;
 
     static QString readLanguage(const QString &path);
+    // OMARCHY_LANGUAGE_FILE, else $XDG_CONFIG_HOME/omarchy/language, else
+    // ~/.config/omarchy/language. Matches omarchy-language.
+    static QString languageFilePath();
     static QString pluralCategory(const QString &language, long long count);
     static QLocale formatLocale(const QString &language);
 

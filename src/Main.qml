@@ -15,7 +15,7 @@ ApplicationWindow {
 
     Material.theme: Material.Dark
     Material.accent: theme.accent
-    Material.roundedScale: theme.radius
+    Material.roundedScale: theme.materialRadius
 
     // The view: "board" (ball in court), "rfi", or "submittal".
     property string view: "board"
@@ -224,6 +224,10 @@ ApplicationWindow {
                     }
 
                     ToolButton {
+                        id: projectButton
+                        Layout.fillWidth: true
+                        Layout.maximumWidth: 260
+                        Layout.minimumWidth: 72
                         text: backend.hasProject
                             ? (backend.projectNumber ? backend.projectNumber + " · " : "") + backend.projectName + "  ▾"
                             : qsTr("Projects") + "  ▾"
@@ -231,6 +235,13 @@ ApplicationWindow {
                         onClicked: projectPicker.open()
                         ToolTip.visible: hovered
                         ToolTip.text: qsTr("Switch project (P)")
+                        contentItem: Label {
+                            text: projectButton.text
+                            font: projectButton.font
+                            color: "#ececf0"
+                            elide: Text.ElideRight
+                            verticalAlignment: Text.AlignVCenter
+                        }
                     }
 
                     Item { Layout.preferredWidth: 6 }
@@ -281,28 +292,61 @@ ApplicationWindow {
                     }
 
                     Button {
+                        id: newRfi
                         visible: backend.hasProject
+                        Layout.maximumWidth: 150
+                        Layout.minimumWidth: 44
                         text: qsTr("New RFI")
                         flat: true
                         onClicked: win.add("rfi")
                         ToolTip.visible: hovered
-                        ToolTip.text: "R"
+                        ToolTip.text: qsTr("New RFI (R)")
+                        contentItem: Label {
+                            text: newRfi.text
+                            font: newRfi.font
+                            color: "#d8d8de"
+                            elide: Text.ElideRight
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
                     }
                     Button {
+                        id: newSubmittal
                         visible: backend.hasProject
+                        Layout.maximumWidth: 170
+                        Layout.minimumWidth: 44
                         text: qsTr("New submittal")
                         flat: true
                         onClicked: win.add("submittal")
                         ToolTip.visible: hovered
-                        ToolTip.text: "S"
+                        ToolTip.text: qsTr("New submittal (S)")
+                        contentItem: Label {
+                            text: newSubmittal.text
+                            font: newSubmittal.font
+                            color: "#d8d8de"
+                            elide: Text.ElideRight
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
                     }
                     Button {
+                        id: exportButton
                         visible: backend.hasProject
+                        Layout.maximumWidth: 120
+                        Layout.minimumWidth: 44
                         text: qsTr("Export")
                         flat: true
                         onClicked: win.exportView()
                         ToolTip.visible: hovered
                         ToolTip.text: qsTr("Export this view as PDF (E)")
+                        contentItem: Label {
+                            text: exportButton.text
+                            font: exportButton.font
+                            color: "#d8d8de"
+                            elide: Text.ElideRight
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
                     }
                     ToolButton {
                         text: "?"

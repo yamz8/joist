@@ -23,9 +23,16 @@ QString Item::code() const {
 
 QJsonObject Item::toJson() const {
     QJsonArray events;
-    for (const Event &event : history)
-        events.append(QJsonObject{{"date", isoDate(event.date)}, {"from", event.from}, {"to", event.to},
-                                  {"note", event.note}, {"action", event.action}});
+    for (const Event &event : history) {
+        QJsonObject object{{"date", isoDate(event.date)}, {"from", event.from}, {"to", event.to},
+                           {"note", event.note}, {"action", event.action}};
+        // Omitted when empty so older logs stay as they were.
+        if (!event.answer.isEmpty())
+            object.insert("answer", event.answer);
+        if (event.due.isValid())
+            object.insert("due", isoDate(event.due));
+        events.append(object);
+    }
     QJsonArray links;
     for (const SheetLink &link : sheets)
         links.append(QJsonObject{{"file", link.file}, {"sheet", link.sheet}});
@@ -62,7 +69,8 @@ Item Item::fromJson(const QJsonObject &object) {
     for (const QJsonValue &value : object["history"].toArray()) {
         const QJsonObject event = value.toObject();
         item.history.append({parseDate(event["date"]), event["from"].toString(), event["to"].toString(),
-                             event["note"].toString(), event["action"].toString()});
+                             event["note"].toString(), event["action"].toString(), event["answer"].toString(),
+                             parseDate(event["due"])});
     }
     for (const QJsonValue &value : object["sheets"].toArray()) {
         const QJsonObject link = value.toObject();
@@ -87,7 +95,15 @@ int Project::nextNumber(const QString &type) const {
     for (const Item &item : items)
         if (item.type == type)
             highest = qMax(highest, item.number);
-    return highest + 1;
+    const int counter = type == "rfi" ? nextRfi : nextSubmittal;
+    return qMax(counter, highest + 1);
+}
+
+int Project::takeNumber(const QString &type) {
+    int &next = type == "rfi" ? nextRfi : nextSubmittal;
+    const int number = nextNumber(type);
+    next = number + 1;
+    return number;
 }
 
 QJsonObject Project::toJson() const {
@@ -99,6 +115,9 @@ QJsonObject Project::toJson() const {
             {"parties", QJsonArray::fromStringList(parties)},
             {"rfiDays", rfiDays},
             {"submittalDays", submittalDays},
+            {"resubmitDays", resubmitDays},
+            {"nextRfi", nextRfi},
+            {"nextSubmittal", nextSubmittal},
             {"items", list}};
 }
 
@@ -110,6 +129,11 @@ Project Project::fromJson(const QJsonObject &object) {
         project.parties.append(value.toString());
     project.rfiDays = object["rfiDays"].toInt(7);
     project.submittalDays = object["submittalDays"].toInt(14);
+    // Missing means this project predates the field: keep the old behavior,
+    // which gave a resubmittal the review window.
+    project.resubmitDays = object.contains("resubmitDays") ? object["resubmitDays"].toInt(7) : project.submittalDays;
+    project.nextRfi = object["nextRfi"].toInt();
+    project.nextSubmittal = object["nextSubmittal"].toInt();
     for (const QJsonValue &value : object["items"].toArray())
         project.items.append(Item::fromJson(value.toObject()));
     return project;
@@ -178,9 +202,14 @@ QString ProjectStore::pathFor(const QString &directory, const Project &project) 
     return path;
 }
 
-QString ProjectStore::find(const QString &directory, const QString &name) {
+QString ProjectStore::find(const QString &directory, const QString &name, Match *match) {
+    auto finish = [&](const QStringList &matches) {
+        if (match)
+            *match = matches.isEmpty() ? Match::None : matches.size() == 1 ? Match::One : Match::Many;
+        return matches.size() == 1 ? matches.first() : QString();
+    };
     if (name.endsWith(".json") && QFileInfo::exists(name))
-        return QFileInfo(name).absoluteFilePath();
+        return finish({QFileInfo(name).absoluteFilePath()});
     QStringList matches;
     for (const QString &path : files(directory)) {
         Project project;
@@ -193,7 +222,34 @@ QString ProjectStore::find(const QString &directory, const QString &name) {
                 || (!project.number.isEmpty() && project.number.compare(name, Qt::CaseInsensitive) == 0)))
             matches.append(path);
     }
-    return matches.size() == 1 ? matches.first() : QString();
+    return finish(matches);
+}
+
+QString portablePath(const QString &path) {
+    if (path.isEmpty() || path.startsWith("~/") || path == "~")
+        return path;
+    const QString absolute = QFileInfo(path).absoluteFilePath();
+    const QString home = QDir::homePath();
+    if (absolute == home)
+        return "~";
+    if (absolute.startsWith(home + "/"))
+        return "~" + absolute.mid(home.size());
+    return absolute;
+}
+
+QString resolvePath(const QString &path) {
+    if (path == "~" || path.startsWith("~/"))
+        return QDir::homePath() + path.mid(1);
+    return path;
+}
+
+bool parseDays(const QString &text, int *days) {
+    bool ok = false;
+    const int value = text.trimmed().toInt(&ok);
+    if (!ok || value < 0 || value > 3650 || !days)
+        return false;
+    *days = value;
+    return true;
 }
 
 QStringList closingActions(const QString &type) {

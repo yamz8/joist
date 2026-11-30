@@ -50,7 +50,7 @@ Rectangle {
     Pane {
         anchors.centerIn: parent
         padding: 24
-        Material.roundedScale: theme.radius
+        Material.roundedScale: theme.materialRadius
         background: Rectangle { color: "#17171a"; radius: theme.radius; border.color: "#2a2a30" }
 
         ColumnLayout {
